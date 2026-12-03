@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { parseCsv, encodeCell, editsFor, applyEdits, pasteCells, cellAt, cellStart } = require('../out/csv');
+const { parseCsv, encodeCell, editsFor, applyEdits, pasteCells, cellAt, cellStart, rowChanges } = require('../out/csv');
 const { pickLang, uiText } = require('../out/i18n');
 
 // 작업 하나를 적용한 결과 글자를 돌려준다.
@@ -295,6 +295,64 @@ test('글자 위치와 셀 번호를 서로 바꾼다(글자 편집기와 표를
     assert.equal(cellStart(doc, 3, 0), undefined);
     // 셀 시작 자리는 다시 그 셀로 돌아온다
     for (const [r, c] of [[0, 0], [0, 1], [0, 2], [1, 0], [2, 0], [2, 1]]) assert.deepEqual(at(cellStart(doc, r, c)), [r, c]);
+});
+
+test('git 기준 판과 행 단위로 비교해 추가, 수정, 지움으로 나눈다', () => {
+    const t = (s) => (s ? s.split(' ').map((v) => [v]) : []);
+    const none = { add: [], mod: [], del: [] };
+    assert.deepEqual(rowChanges(t('a b c'), t('a b c')), none);
+    assert.deepEqual(rowChanges(t('a b c'), t('a x c')), { add: [], mod: [[1, 1]], del: [] });
+    assert.deepEqual(rowChanges(t('a b c'), t('a b n m c')), { add: [[2, 3]], mod: [], del: [] });
+    assert.deepEqual(rowChanges(t('a b c'), t('x a b c')), { add: [[0, 0]], mod: [], del: [] });
+    assert.deepEqual(rowChanges(t('a b c'), t('a c')), { add: [], mod: [], del: [1] });
+    assert.deepEqual(rowChanges(t('a b c'), t('a b')), { add: [], mod: [], del: [2] });
+    assert.deepEqual(rowChanges(t('a b c'), t('')), { add: [], mod: [], del: [0] });
+    assert.deepEqual(rowChanges(t(''), t('a b')), { add: [[0, 1]], mod: [], del: [] });
+    // 셀 안 줄바꿈은 \r\n과 \n을 같게 본다(git 인덱스에는 \n으로 들어가 있을 수 있다). 셀 수가 다르면 다른 행이다.
+    assert.deepEqual(rowChanges([['a\nb', 'c']], [['a\r\nb', 'c']]), none);
+    assert.deepEqual(rowChanges([['a', 'b']], [['a', 'b', '']]), { add: [], mod: [[0, 0]], del: [] });
+});
+
+test('긴 표에서 멀리 떨어진 변경은 따로 잡고, 차이가 아주 많으면 같은 번호끼리 비교한다', () => {
+    const base = Array.from({ length: 5000 }, (_, i) => [String(i), 'x']);
+    const cur = base.map((r) => r.slice());
+    cur[10][1] = 'y';
+    cur[4000][1] = 'y';
+    cur.splice(2000, 1);
+    assert.deepEqual(rowChanges(base, cur), { add: [], mod: [[10, 10], [3999, 3999]], del: [2000] });
+    // 2500행을 고치면 차이가 상한(1000)을 넘는다. 행 수가 같으므로 같은 번호끼리 비교한다.
+    const half = rowChanges(base, base.map((r, i) => (i % 2 ? [r[0], 'z'] : r)));
+    assert.equal(half.mod.length, 2500);
+    assert.deepEqual(half.mod.slice(0, 2), [[1, 1], [3, 3]]);
+    // 이어서 고친 행은 한 구간으로 묶는다.
+    assert.deepEqual(rowChanges(base, base.map((r, i) => (i >= 100 && i < 1700 ? [r[0], 'z'] : r))), { add: [], mod: [[100, 1699]], del: [] });
+    // 행 수가 다르면 앞뒤 같은 행 사이를 통째로 하나로 본다.
+    const grown = base.map((r, i) => (i % 2 ? [r[0], 'z'] : r)).concat([['new', 'x']]);
+    assert.deepEqual(rowChanges(base, grown), { add: [], mod: [[1, 5000]], del: [] });
+});
+
+test('행 비교는 가장 긴 공통 행만큼 그대로 둔다(무작위 표 500개)', () => {
+    let seed = 7;
+    const rand = (n) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+    const lcs = (a, b) => {
+        const L = Array.from({ length: a.length + 1 }, () => new Array(b.length + 1).fill(0));
+        for (let i = a.length - 1; i >= 0; i--) for (let j = b.length - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+        return L[0][0];
+    };
+    for (let round = 0; round < 500; round++) {
+        const a = Array.from({ length: rand(12) }, () => String(rand(3)));
+        const b = Array.from({ length: rand(12) }, () => String(rand(3)));
+        const { add, mod, del } = rowChanges(a.map((v) => [v]), b.map((v) => [v]));
+        const changed = new Set();
+        for (const [s, e] of [...add, ...mod]) for (let i = s; i <= e; i++) changed.add(i);
+        // 바뀌지 않은 행은 기준에도 같은 차례로 있고, 그 수가 가장 긴 공통 부분 수열 길이와 같다.
+        const kept = b.filter((_, i) => !changed.has(i));
+        let j = 0;
+        for (const v of a) if (v === kept[j]) j++;
+        assert.equal(j, kept.length, JSON.stringify({ a, b }));
+        assert.equal(kept.length, lcs(a, b), JSON.stringify({ a, b }));
+        for (const p of del) assert.ok(p >= 0 && p <= b.length);
+    }
 });
 
 test('언어는 설정이 먼저이고, 자동이면 VS Code 표시 언어가 한국어일 때만 한국어다', () => {

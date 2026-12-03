@@ -464,3 +464,109 @@ export function rowsSplice(prev: string[][], next: string[][]): { start: number;
     }
     return { start, del: endP - start, rows: next.slice(start, endN) };
 }
+
+/** git 기준 판과 지금 표를 행 단위로 비교한 결과. add, mod는 지금 표의 [첫 행, 끝 행] 구간들, del은 행이 지워진 위치(그 행 앞, 맨 끝이면 행 수)들이다. */
+export interface RowChanges {
+    add: [number, number][];
+    mod: [number, number][];
+    del: number[];
+}
+
+/** 바뀐 구간: 기준 [a0, a1)이 지금 [b0, b1)으로 바뀜 */
+type Hunk = [a0: number, a1: number, b0: number, b1: number];
+
+/** Myers 비교가 따라갈 차이(넣은 행 + 지운 행) 수 상한. 되짚을 기록이 이 수의 제곱만큼 커져서 둔다. */
+const DIFF_MAX = 1000;
+
+/**
+ * 기준 표(base, git 인덱스 판)에서 지금 표(cur)로 바뀐 행을 VS Code 글자 편집기의 변경 표시처럼 나눈다. 바뀐 구간마다
+ * 지금 표 쪽에 행이 없으면 지움, 기준 쪽에 행이 없으면 추가, 둘 다 있으면 수정이다. 셀 안 줄바꿈은 \r\n과 \n을 같게 본다
+ * (git이 인덱스에 \n으로 넣어 두는 설정이 Windows 기본이다).
+ */
+export function rowChanges(base: string[][], cur: string[][]): RowChanges {
+    const key = (row: string[]): string => {
+        const s = JSON.stringify(row);
+        return s.includes('\\r') ? JSON.stringify(row.map((v) => v.replace(/\r\n?/g, '\n'))) : s;
+    };
+    const a = base.map(key);
+    const b = cur.map(key);
+    // 앞뒤의 같은 행은 건너뛴다. 셀 몇 개를 고친 흔한 경우는 비교할 구간이 아주 작아진다.
+    let lo = 0;
+    while (lo < a.length && lo < b.length && a[lo] === b[lo]) lo++;
+    let ea = a.length;
+    let eb = b.length;
+    while (ea > lo && eb > lo && a[ea - 1] === b[eb - 1]) {
+        ea--;
+        eb--;
+    }
+    const out: RowChanges = { add: [], mod: [], del: [] };
+    const put = ([a0, a1, b0, b1]: Hunk): void => {
+        if (b0 === b1) return void out.del.push(b0);
+        const list = a0 === a1 ? out.add : out.mod;
+        const last = list[list.length - 1];
+        // 같은 번호끼리 비교하면 행마다 구간이 하나씩 생긴다. 이어진 행은 한 구간으로 묶는다(Myers 구간은 늘 떨어져 있다).
+        if (last && last[1] === b0 - 1) last[1] = b1 - 1;
+        else list.push([b0, b1 - 1]);
+    };
+    const hunks = myers(a.slice(lo, ea), b.slice(lo, eb));
+    if (hunks) for (const [a0, a1, b0, b1] of hunks) put([lo + a0, lo + a1, lo + b0, lo + b1]);
+    // shortcut: 차이가 DIFF_MAX를 넘으면 행 수가 같을 때는 같은 번호끼리, 다르면 구간 전체를 하나로 본다. 더 정확해야 하면 선형 공간 Myers로 바꾼다.
+    else if (ea === eb) {
+        for (let i = lo; i < ea; i++) if (a[i] !== b[i]) put([i, i + 1, i, i + 1]);
+    } else put([lo, ea, lo, eb]);
+    return out;
+}
+
+/** Myers 비교(1986): a를 b로 바꾸는 가장 짧은 고침의 바뀐 구간들을 앞에서부터 돌려준다. 차이가 DIFF_MAX를 넘으면 undefined. */
+function myers(a: string[], b: string[]): Hunk[] | undefined {
+    const n = a.length;
+    const m = b.length;
+    const off = DIFF_MAX + 1;
+    // v[off + k]: 대각선 k(x - y)에서 가장 멀리 간 x. trace[d]는 d번째 단계 앞의 v에서 대각선 -d-1 ~ d+1만 떼어 둔 것이다.
+    const v = new Int32Array(2 * DIFF_MAX + 3);
+    const trace: Int32Array[] = [];
+    for (let d = 0; d <= DIFF_MAX; d++) {
+        trace.push(v.slice(off - d - 1, off + d + 2));
+        for (let k = -d; k <= d; k += 2) {
+            let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+            let y = x - k;
+            while (x < n && y < m && a[x] === b[y]) {
+                x++;
+                y++;
+            }
+            v[off + k] = x;
+            if (x >= n && y >= m) return backtrack(trace, n, m);
+        }
+    }
+    return undefined;
+}
+
+/** myers의 기록을 끝에서부터 되짚어, 같은 행(대각선) 없이 이어진 고침들을 바뀐 구간 하나로 묶는다. */
+function backtrack(trace: Int32Array[], n: number, m: number): Hunk[] {
+    const out: Hunk[] = [];
+    let x = n;
+    let y = m;
+    // 모으는 중인 바뀐 구간의 끝(x, y)
+    let end: [number, number] | undefined;
+    for (let d = trace.length - 1; d > 0; d--) {
+        const t = trace[d];
+        const at = (k: number): number => t[k + d + 1];
+        const k = x - y;
+        // 이 단계의 고침: 아래로(b의 행을 넣음) 아니면 오른쪽으로(a의 행을 지움). 고침 바로 뒤 sx부터 (x, y)까지는 같은 행이다.
+        const down = k === -d || (k !== d && at(k - 1) < at(k + 1));
+        const pk = down ? k + 1 : k - 1;
+        const px = at(pk);
+        const sx = down ? px : px + 1;
+        if (x > sx) {
+            if (end) out.push([x, end[0], y, end[1]]);
+            end = undefined;
+            x = sx;
+            y = sx - k;
+        }
+        end ??= [x, y];
+        x = px;
+        y = px - pk;
+    }
+    if (end) out.push([x, end[0], y, end[1]]);
+    return out.reverse();
+}

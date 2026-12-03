@@ -80,6 +80,12 @@ const OVERSCAN = 8;
 const COL_OVERSCAN = 3;
 /** 셀 글자가 너무 길면 앞부분만 그린다. */
 const SHOW_MAX = 300;
+/** 미니맵에서 기본 높이 행 하나의 높이(px). VS Code 미니맵처럼 2px이고 배율과 상관없다. */
+const MINI_ROW = 2;
+/** 미니맵 오른쪽 띠(파일 전체의 git 표시) 너비. table.css의 #miniSlider right와 같아야 한다. */
+const MINI_STRIP = 8;
+/** 미니맵 왼쪽 가장자리의 git 막대 너비 */
+const MINI_GUTTER = 2;
 
 const grid = document.getElementById('grid') as HTMLDivElement;
 const table = document.getElementById('table') as HTMLTableElement;
@@ -98,6 +104,10 @@ const findBox = document.getElementById('find') as HTMLDivElement;
 const findInput = document.getElementById('findInput') as HTMLInputElement;
 const findCount = document.getElementById('findCount') as HTMLSpanElement;
 const findButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#find button'));
+const mini = document.getElementById('mini') as HTMLDivElement;
+const miniCanvas = mini.querySelector('canvas') as HTMLCanvasElement;
+const miniCtx = miniCanvas.getContext('2d') as CanvasRenderingContext2D;
+const miniSlider = document.getElementById('miniSlider') as HTMLDivElement;
 const ruler = document.createElement('canvas').getContext('2d') as CanvasRenderingContext2D;
 /**
  * 배율 100%일 때의 글자 크기와 글꼴(VS Code 편집기 글꼴).
@@ -181,6 +191,15 @@ let foundSet = new Set<number>();
 /** 지금 결과의 순번. 결과가 없으면 -1 */
 let foundIdx = -1;
 let findTimer = 0;
+
+// git 인덱스 판과 달라진 행. 확장(git.ts)이 `git` 메시지로 보내 주고, 미니맵과 행 번호에 표시한다.
+let git: { add: [number, number][]; mod: [number, number][]; del: number[] } = { add: [], mod: [], del: [] };
+/** 행 번호마다 1이면 추가, 2면 수정 */
+let gitMark = new Uint8Array(0);
+/** 행이 지워진 위치(그 행 앞)들 */
+let gitDel = new Set<number>();
+/** 미니맵 슬라이더를 끄는 중: 누른 마우스 y, 그때 스크롤 값, 표 스크롤 1px에 슬라이더가 움직이는 양(miniGeom의 k) */
+let miniDrag: { y: number; top: number; k: number } | null = null;
 
 const clamp = (v: number, lo: number, hi: number): number => Math.min(Math.max(v, lo), hi);
 const cell = (r: number, c: number): string => rows[r]?.[c] ?? '';
@@ -315,6 +334,7 @@ function render(): void {
         addrText.textContent = '';
         selText.textContent = '';
         drawn = { start: 0, end: 0, c0: 0, c1: -1 };
+        drawMini();
         return;
     }
     const fb = firstBody();
@@ -371,6 +391,7 @@ function render(): void {
     selText.textContent = count > 1 ? text.selected.replace('{n}', count.toLocaleString()) : '';
     placeEditor();
     saveState();
+    drawMini();
 }
 
 /** 탭을 옮겼다 와도 이어지게 지금 셀과 스크롤 자리를 웹뷰 상태에 둔다. */
@@ -410,7 +431,8 @@ function rowHtml(r: number, rs: Rect[], multi: boolean, mvR: [number, number] | 
     const on = rs.some(([r1, , r2]) => r >= r1 && r <= r2);
     // 행 번호 아래쪽 경계를 끌면 높이가 바뀐다.
     const mv = mvR && r >= mvR[0] && r <= mvR[1] ? ' mv' : '';
-    let h = `<th class="num${on ? ' on' : ''}${mv}" data-r="${r}">${r + 1}<span class="rs rs-r" data-rr="${r}"></span></th>`;
+    const g = gitClass(r);
+    let h = `<th class="num${on ? ' on' : ''}${mv}${g && ` ${g}`}" data-r="${r}">${r + 1}<span class="rs rs-r" data-rr="${r}"></span></th>`;
     for (const c of plan) {
         if (typeof c !== 'number') {
             h += '<td class="gap"></td>';
@@ -1165,8 +1187,151 @@ function onScrollFrame(): void {
     if (v.start >= drawn.start && v.end <= drawn.end && v.c0 >= drawn.c0 && v.c1 <= drawn.c1) {
         placeEditor();
         saveState();
+        drawMini();
     } else render();
 }
+
+/** 행 번호 칸의 git 표시: 추가, 수정, 그 행 앞에서 지움, 마지막 행 뒤에서 지움 */
+function gitClass(r: number): string {
+    if (gitMark[r]) return gitMark[r] === 1 ? 'g-add' : 'g-mod';
+    if (gitDel.has(r)) return 'g-del';
+    return r === rows.length - 1 && gitDel.has(rows.length) ? 'g-end' : '';
+}
+
+/** 화면에 있는 행 번호 칸의 git 표시만 바꾼다. 표 전체를 새로 만들면 두 번 누르기가 끊길 수 있어서다. */
+function paintGit(): void {
+    table.querySelectorAll<HTMLElement>('th.num').forEach((th) => {
+        th.classList.remove('g-add', 'g-mod', 'g-del', 'g-end');
+        const g = gitClass(Number(th.dataset.r));
+        if (g) th.classList.add(g);
+    });
+}
+
+/** 고정폭 글꼴에서 글자가 차지하는 칸 수. 한글, 한자 같은 넓은 글자는 두 칸이다. max 칸까지만 센다. */
+function textCols(v: string, max: number): number {
+    let n = 0;
+    for (let i = 0; i < v.length && n < max; i++) n += v.charCodeAt(i) >= 0x2e80 ? 2 : 1;
+    return Math.min(n, max);
+}
+
+/**
+ * 미니맵 배율과 위치(화면 px). s: 본문을 미니맵으로 줄이는 배율, off: 미니맵 내용을 위로 민 양, k: 표 스크롤 1px에
+ * 슬라이더가 움직이는 양, strip: 오른쪽 띠의 배율. VS Code 미니맵처럼 표가 미니맵보다 길면 슬라이더와 같은 비율로 내용을 민다.
+ */
+function miniGeom(): { V: number; s: number; off: number; k: number; strip: number } {
+    const H = tops[tops.length - 1];
+    const V = Math.max(grid.clientHeight - headH(), 0);
+    const h = mini.clientHeight;
+    const s = MINI_ROW / (BASE_ROW_H * zoom);
+    const over = H * s - h;
+    return {
+        V,
+        s,
+        off: over > 0 ? clamp((grid.scrollTop * over) / (H - V), 0, over) : 0,
+        k: over > 0 ? (h - V * s) / (H - V) : s,
+        strip: H > 0 ? Math.min(s, h / H) : s,
+    };
+}
+
+/**
+ * 미니맵을 표시한다. 셀 글자는 글자 수만큼의 짧은 막대로(VS Code 미니맵처럼) 나타내고, 왼쪽 가장자리에는 미니맵에 보이는 구간의
+ * git 막대, 오른쪽 띠에는 파일 전체의 git 표시를 넣은 뒤 슬라이더를 표에 보이는 구간에 맞춘다. 고정된 머리글 행은 빼고 본문 행만 넣는다.
+ */
+function drawMini(): void {
+    // 설정 gameCsvViewer.minimap이 꺼져 있으면 미니맵이 숨어 있다(body에 mini가 없음, table.css).
+    if (!document.body.classList.contains('mini')) return;
+    const dpr = window.devicePixelRatio || 1;
+    const cw = Math.round(mini.clientWidth * dpr);
+    const ch = Math.round(mini.clientHeight * dpr);
+    // 캔버스 크기를 다시 정하면 내용도 비워진다.
+    if (miniCanvas.width !== cw || miniCanvas.height !== ch) {
+        miniCanvas.width = cw;
+        miniCanvas.height = ch;
+    } else miniCtx.clearRect(0, 0, cw, ch);
+    miniSlider.hidden = !rows.length;
+    if (!rows.length) return;
+    if (layoutDirty) layout();
+    const g = miniGeom();
+    const fb = firstBody();
+    const n = tops.length - 1;
+    const S = g.s * dpr;
+    const off = g.off * dpr;
+    const textW = cw - Math.round(MINI_STRIP * dpr);
+    const ctx = miniCtx;
+    setRulerFont();
+    const charW = ruler.measureText('0').width * zoom;
+    const pad = PAD_X * zoom;
+    ctx.fillStyle = getComputedStyle(document.body).color;
+    ctx.globalAlpha = 0.5;
+    for (let k = findRow(g.off / g.s); k < n; k++) {
+        const y = Math.round(tops[k] * S - off);
+        if (y >= ch) break;
+        const h = Math.max(1, Math.round(((tops[k + 1] - tops[k]) * S) / 2));
+        const vals = rows[k + fb];
+        for (let c = 0, x = 0; c < vals.length && x * S < textW; x += widths[c++]) {
+            const inner = widths[c] - 2 * pad;
+            if (!vals[c] || inner <= 0) continue;
+            const x0 = Math.round(MINI_GUTTER * dpr + (x + pad) * S);
+            const w = Math.min(textCols(vals[c], inner / charW) * charW * S, textW - x0);
+            if (w > 0) ctx.fillRect(x0, y, Math.max(1, Math.round(w)), h);
+        }
+    }
+    ctx.globalAlpha = 1;
+    const css = getComputedStyle(document.documentElement);
+    const min = Math.round(2 * dpr);
+    /** git 표시를 x부터 너비 w로 넣는다. scale, shift: 본문 위치를 캔버스 위치로 바꾸는 배율과 민 양 */
+    const marks = (x: number, w: number, scale: number, shift: number): void => {
+        const at = (r: number): number => Math.round(tops[clamp(r - fb, 0, n)] * scale - shift);
+        for (const [list, color] of [
+            [git.add, '--git-add'],
+            [git.mod, '--git-mod'],
+        ] as const) {
+            ctx.fillStyle = css.getPropertyValue(color).trim();
+            for (const [r1, r2] of list) if (r2 >= fb) ctx.fillRect(x, at(r1), w, Math.max(at(r2 + 1) - at(r1), min));
+        }
+        ctx.fillStyle = css.getPropertyValue('--git-del').trim();
+        for (const r of git.del) if (r >= fb) ctx.fillRect(x, at(r) - min / 2, w, min);
+    };
+    marks(0, Math.round(MINI_GUTTER * dpr), S, off);
+    marks(textW + Math.round(2 * dpr), cw - textW - Math.round(3 * dpr), g.strip * dpr, 0);
+    miniSlider.style.top = `${grid.scrollTop * g.k}px`;
+    miniSlider.style.height = `${g.V * g.s}px`;
+}
+
+// 미니맵: 슬라이더를 끌면 표가 따라 스크롤된다. 다른 곳을 누르면 그곳이 표 세로 가운데에 오게 옮긴 뒤 이어서 끌 수 있다
+// (VS Code 미니맵과 같다). 오른쪽 띠는 파일 전체 비율로 옮긴다.
+mini.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !rows.length) return;
+    // 입력칸 포커스를 지키려고 기본 동작을 막는다.
+    e.preventDefault();
+    const g = miniGeom();
+    const b = mini.getBoundingClientRect();
+    if (e.target !== miniSlider) {
+        const y = e.clientY - b.top;
+        grid.scrollTop = (e.clientX - b.left >= b.width - MINI_STRIP ? y / g.strip : (y + g.off) / g.s) - g.V / 2;
+    }
+    miniDrag = { y: e.clientY, top: grid.scrollTop, k: g.k };
+    mini.classList.add('drag');
+});
+window.addEventListener('mousemove', (e) => {
+    if (!miniDrag) return;
+    // 표 화면 밖에서 버튼을 놓아 mouseup을 놓쳤으면 거기서 끝낸다.
+    if (!(e.buttons & 1)) return endMiniDrag();
+    grid.scrollTop = miniDrag.top + (e.clientY - miniDrag.y) / miniDrag.k;
+});
+window.addEventListener('mouseup', () => endMiniDrag());
+function endMiniDrag(): void {
+    miniDrag = null;
+    mini.classList.remove('drag');
+}
+// 미니맵 위에서 휠을 굴려도 표가 스크롤된다. Ctrl+휠 확대는 문서 전체에서 받는다.
+mini.addEventListener(
+    'wheel',
+    (e) => {
+        if (!e.ctrlKey) grid.scrollBy(e.deltaX, e.deltaY);
+    },
+    { passive: true },
+);
 
 // 행, 열 끌어 옮기기(2026-11-21 "드래그 시 애니메이션, 어디로 들어갈지 미리보기, 드래그인지 아닌지 티가 안 난다").
 // 끄는 동안: 옮기는 원래 자리는 흐리게(mv-src), 묶음 크기의 유령 상자가 마우스를 따라오고, 놓을 자리는 빛나는 선이 미끄러지며 옮겨 간다.
@@ -1421,7 +1586,7 @@ for (const b of zoomButtons) {
 }
 
 window.addEventListener('message', (e: MessageEvent) => {
-    const m = e.data as { type?: string; rows?: string[][]; text?: Record<string, string>; mode?: unknown; view?: unknown; remeasure?: boolean; start?: number; del?: number; row?: number; col?: number };
+    const m = e.data as { type?: string; rows?: string[][]; text?: Record<string, string>; mode?: unknown; view?: unknown; remeasure?: boolean; start?: number; del?: number; row?: number; col?: number; on?: unknown };
     if (m.type === 'select') {
         if (!Number.isInteger(m.row) || !Number.isInteger(m.col)) return;
         jumpTo = { row: m.row!, col: m.col! };
@@ -1451,6 +1616,24 @@ window.addEventListener('message', (e: MessageEvent) => {
     }
     if (m.type === 'mode') {
         if (isHeaderMode(m.mode) && m.mode !== mode) setMode(m.mode);
+        return;
+    }
+    if (m.type === 'minimap') {
+        // 미니맵을 켜고 끄면 표 영역 너비가 바뀌어 보이는 열이 달라진다. 바뀌었을 때만 표를 갱신한다.
+        const on = m.on === true;
+        if (document.body.classList.contains('mini') === on) return;
+        document.body.classList.toggle('mini', on);
+        if (loaded) render();
+        return;
+    }
+    if (m.type === 'git') {
+        git = e.data as typeof git;
+        gitMark = new Uint8Array(git.add.concat(git.mod).reduce((len, [, end]) => Math.max(len, end + 1), 0));
+        for (const [s, end] of git.add) gitMark.fill(1, s, end + 1);
+        for (const [s, end] of git.mod) gitMark.fill(2, s, end + 1);
+        gitDel = new Set(git.del);
+        paintGit();
+        if (loaded) drawMini();
         return;
     }
     if (m.type === 'view') {
@@ -1525,6 +1708,8 @@ function applyRows(remeasure: boolean): void {
 // 글꼴이 바뀌었으면 자동 열 너비와 행 번호 너비를 다시 잰다. 사용자가 바꾼 너비는 그대로 둔다.
 let lastFont = JSON.stringify(baseFont());
 new MutationObserver(() => {
+    // 테마 색이 바뀌었을 수 있으니 캔버스의 미니맵 색도 새로 읽는다.
+    if (loaded) drawMini();
     const now = JSON.stringify(baseFont());
     if (now === lastFont) return;
     lastFont = now;

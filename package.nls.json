@@ -19,5 +19,7 @@
   "config.headerMode.none": "No header",
   "config.defaultEditor.description": "How CSV and TSV files open. text opens the normal text editor, table opens the table view. Either way, while a table view is in front, other CSV files you open also open as tables, and the buttons at the top right switch between the two.",
   "config.defaultEditor.text": "Text editor",
-  "config.defaultEditor.table": "Table view"
+  "config.defaultEditor.table": "Table view",
+  "config.minimap.description": "Show a minimap instead of the vertical scrollbar in the table view. Drag the slider or click the minimap to scroll. When off, the normal scrollbar comes back.",
+  "config.gitChanges.description": "Mark rows that differ from the git index (the staged version) on the row numbers and the minimap, like the change bars in the text editor. When off, git is not read."
 }

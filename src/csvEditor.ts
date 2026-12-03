@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { cellAt, cellStart, CsvDoc, CsvOp, editsFor, parseCsv, rowsSplice, staleCells, validOp } from './csv';
+import { watchGit } from './git';
 import { Lang, pickLang, uiText } from './i18n';
 import { recordSizes, sameSizes, sizesFollow, sanitizeView, SizeHistory, takeSizeStep, textPrint, ViewSettings } from './view';
 
@@ -18,6 +19,15 @@ function currentHeaderMode(): HeaderMode {
         return isHeaderMode(v) ? v : 'row';
     } catch {
         return 'row';
+    }
+}
+
+/** 켜고 끄는 설정(미니맵, git 변경 표시)을 읽는다. 기본은 켜짐이라, false가 아니거나 읽다가 문제가 생기면 켜짐이다. */
+function settingOn(key: 'minimap' | 'gitChanges'): boolean {
+    try {
+        return vscode.workspace.getConfiguration('gameCsvViewer').get(key) !== false;
+    } catch {
+        return true;
     }
 }
 
@@ -148,6 +158,17 @@ export class CsvEditorProvider implements vscode.CustomTextEditorProvider {
                 );
             }, 20);
         };
+        // git 인덱스 판과 달라진 행을 표 화면에 알린다(git.ts). 표 화면은 미니맵과 행 번호에 표시한다.
+        // 설정 gameCsvViewer.gitChanges가 꺼져 있으면 git을 읽지 않고, 끄는 순간 표 화면의 표시를 비운다.
+        let git: ReturnType<typeof watchGit> | undefined;
+        const setGit = (): void => {
+            const on = settingOn('gitChanges');
+            if (on === !!git) return;
+            git?.dispose();
+            git = on ? watchGit(document, delimiter, () => current().values, (c) => void webview.postMessage({ type: 'git', ...c })) : undefined;
+            if (!on) void webview.postMessage({ type: 'git', add: [], mod: [], del: [] });
+        };
+        setGit();
 
         // 작업은 하나씩 차례로 처리한다. 앞 작업이 반영된 글자에서 다음 작업 위치를 계산해야 하기 때문이다.
         let queue: Promise<unknown> = Promise.resolve();
@@ -199,6 +220,8 @@ export class CsvEditorProvider implements vscode.CustomTextEditorProvider {
         const sendText = (): void => void webview.postMessage({ type: 'text', text: uiText(currentLang()) });
         // 머리글 고정 방식도 설정 하나를 모든 표가 같이 쓴다. 한 표에서 바꾸면 열려 있는 다른 표도 바로 바뀐다.
         const sendMode = (): void => void webview.postMessage({ type: 'mode', mode: currentHeaderMode() });
+        // 미니맵 설정도 모든 표가 같이 쓴다. HTML에 처음 값을 넣어 두지만, 표 화면이 숨었다 다시 뜨면 그 HTML을 다시 쓰므로 그때도 보낸다.
+        const sendMini = (): void => void webview.postMessage({ type: 'minimap', on: settingOn('minimap') });
         // 배율, 열 너비, 행 높이는 파일마다 기억한다(view.ts). 파일 주소를 열쇠로 확장 저장소에 둔다.
         const viewKey = `view:${document.uri.toString()}`;
         const history = this.historyFor(document.uri);
@@ -255,22 +278,27 @@ export class CsvEditorProvider implements vscode.CustomTextEditorProvider {
                 // 되돌리기, 다시 하기는 열 순서가 바뀌었을 수 있다(크기 다시 하기 기록은 noteTextChange가 맞춘다).
                 if (e.reason !== undefined) remeasure = true;
                 send();
+                git?.update();
             }),
             vscode.workspace.onDidChangeConfiguration((e) => {
                 if (e.affectsConfiguration('gameCsvViewer.language')) sendText();
                 if (e.affectsConfiguration('gameCsvViewer.headerMode')) sendMode();
+                if (e.affectsConfiguration('gameCsvViewer.minimap')) sendMini();
+                if (e.affectsConfiguration('gameCsvViewer.gitChanges')) setGit();
             }),
             webview.onDidReceiveMessage((m) => {
                 if (m.type === 'ready') {
                     // 표보다 먼저 보내야 표 화면이 처음부터 기억한 크기로 그린다. 표 화면이 새로 떴으니 표 전체를 보낸다.
                     sendText();
                     sendMode();
+                    sendMini();
                     void webview.postMessage({ type: 'view', view: sanitizeView(this.memory.get(viewKey)) });
                     // 글자 편집기에서 바꿔 끼운 표면 그 커서 자리 셀을 고르게 한다(표 화면은 표를 받은 뒤에 고른다).
                     const at = this.openAt.get(document.uri.toString());
                     this.openAt.delete(document.uri.toString());
                     if (at) void webview.postMessage({ type: 'select', row: at[0], col: at[1] });
                     send(true);
+                    git?.update();
                     // 파일 끝까지 닫히지 않은 따옴표가 있으면 끝에 붙인 행, 열이 그 셀 안으로 들어간다. 한 번 알린다.
                     if (current().openQuote && !warnedQuote) {
                         warnedQuote = true;
@@ -324,6 +352,7 @@ export class CsvEditorProvider implements vscode.CustomTextEditorProvider {
             clearTimeout(timer);
             if (this.runAtMenuCell === runAtMenuCell) this.runAtMenuCell = undefined;
             subs.forEach((s) => s.dispose());
+            git?.dispose();
         });
     }
 
@@ -351,12 +380,12 @@ export class CsvEditorProvider implements vscode.CustomTextEditorProvider {
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
 <link rel="stylesheet" href="${css}">
 </head>
-<body data-mode="${currentHeaderMode()}">
+<body data-mode="${currentHeaderMode()}"${settingOn('minimap') ? ' class="mini"' : ''}>
 <div id="bar"><span class="group"><span class="group-label" id="modeLabel">${text.headerLabel}</span><span id="mode" class="seg" role="group" aria-label="${text.headerLabel}"><button type="button" data-mode="none" title="${text.modeNoneTip}">${text.modeNone}</button><button type="button" data-mode="row" title="${text.modeRowTip}">${text.modeRow}</button><button type="button" data-mode="column" title="${text.modeColumnTip}">${text.modeColumn}</button></span></span><span class="group"><span class="group-label" id="zoomLabel">${text.zoomLabel}</span><span id="zoom" class="seg" role="group" aria-label="${text.zoomLabel}"><button type="button" data-zoom="out" title="${text.zoomOut}">-</button><button type="button" data-zoom="reset" id="zoomPct" title="${text.zoomReset}">100%</button><button type="button" data-zoom="in" title="${text.zoomIn}">+</button></span></span><span id="addr"></span><span id="selinfo"></span><span id="note"></span><span id="size"></span></div>
-<div id="grid">
+<div id="main"><div id="grid">
 <div id="empty" hidden data-vscode-context='{"webviewSection":"empty","preventDefaultContextMenuItems":true}'>${text.emptyFile}</div>
 <table id="table" data-vscode-context='{"webviewSection":"cell","preventDefaultContextMenuItems":true}'></table>
-</div>
+</div><div id="mini"><canvas></canvas><div id="miniSlider"></div></div></div>
 <textarea id="editor" spellcheck="false" autocomplete="off"></textarea>
 <div id="find" hidden><input id="findInput" type="text" spellcheck="false" autocomplete="off" placeholder="${text.findPlaceholder}"><span id="findCount"></span><button type="button" data-find="prev" title="${text.findPrev}">↑</button><button type="button" data-find="next" title="${text.findNext}">↓</button><button type="button" data-find="close" title="${text.findClose}">×</button></div>
 <script nonce="${nonce}" src="${js}"></script>
