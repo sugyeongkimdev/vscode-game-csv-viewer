@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.36
+
+- A minimap replaces the vertical scrollbar in the table view. Drag the slider, click a spot to bring that row to the middle, or use the mouse wheel over it.
+- Rows that differ from the git index (the staged version) are marked on the row numbers and the minimap: green for added, blue for modified, red for deleted. A strip at the right edge of the minimap shows the changes in the whole file. Unsaved edits are included.
+- New settings `gameCsvViewer.minimap` and `gameCsvViewer.gitChanges` turn the minimap and the git markers off. Both are on by default.
+
 ## 0.1.34
 
 - Cursor: the "Open as Table" and "Open as Text" buttons now show in the editor title bar and switch the tab in place.
